@@ -1,7 +1,7 @@
 import { MODULE_ID } from "./constants.mjs";
 import { TradingWindowBase, esc } from "./window-base.mjs";
 import { chooseFile, chooseFiles } from "./file-picker.mjs";
-import { validateItemsBundle, planItemsImport, matchAssetFiles, docHash, MAX_ITEMS_BYTES } from "./items-bundle.mjs";
+import { validateItemsBundle, planItemsImport, matchAssetFiles, docHash, systemShape, MAX_ITEMS_BYTES } from "./items-bundle.mjs";
 import { appendImportLog, importLogEntry, countsRow, listHtml } from "./lore-import.mjs";
 
 // ---------------------------------------------------------------------------
@@ -69,13 +69,40 @@ function defaultSystem(type) {
   return foundry.utils.deepClone(defaultSystems.get(type));
 }
 
+// Weapon-to-mount links are ids of items on one ship, so a pack item's
+// hardware.weapons is always {}, whatever a default or merge leaves.
 function mergedSystem(type, system) {
-  return foundry.utils.mergeObject(defaultSystem(type), foundry.utils.deepClone(system || {}), { inplace: false });
+  const merged = foundry.utils.mergeObject(defaultSystem(type), foundry.utils.deepClone(system || {}), { inplace: false });
+  if (type === "hardware" && merged.hardware && typeof merged.hardware === "object") merged.hardware.weapons = {};
+  return merged;
 }
 
-function currentDocHash(doc) {
+function docData(doc) {
   const data = doc.toObject();
-  return docHash({ name: data.name, type: data.type, img: data.img, system: data.system });
+  return { name: data.name, type: data.type, img: data.img, system: data.system };
+}
+
+// Whether each system icon exists, checked once per path per session.
+// A relative HEAD works locally and on the Forge, which serves systems/
+// itself rather than from the Assets Library.
+const iconChecks = new Map();
+async function missingSystemIcons(bundle) {
+  const assets = new Set(bundle.assets);
+  const paths = [...new Set(bundle.items.map(i => i.img).filter(p => p && !assets.has(p)))];
+  const todo = paths.filter(p => !iconChecks.has(p));
+  for (const batch of chunks(todo, 20)) {
+    await Promise.all(batch.map(async (path) => {
+      let ok = false;
+      try { ok = (await fetch(path, { method: "HEAD" })).ok; } catch (err) { ok = false; }
+      iconChecks.set(path, ok);
+    }));
+  }
+  return paths.filter(p => !iconChecks.get(p));
+}
+
+function knownWeaponTraits() {
+  const traits = CONFIG.MGT2?.WEAPONS?.traits;
+  return traits && typeof traits === "object" ? Object.keys(traits) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -157,11 +184,12 @@ async function buildItemsIndex(bundle) {
   for (const doc of docs) {
     const key = doc.flags?.[MODULE_ID]?.itemKey;
     if (!key) continue;
+    const current = docData(doc);
     index.items[key] = {
       id: doc.id, uuid: doc.uuid, name: doc.name, type: doc.type, img: doc.img,
       folderKey: doc.folder?.flags?.[MODULE_ID]?.folderKey ?? null,
       flag: foundry.utils.deepClone(doc.flags[MODULE_ID].item || {}),
-      currentDocHash: currentDocHash(doc)
+      current, currentDocHash: docHash(current)
     };
   }
   return { index, pack, docs };
@@ -169,7 +197,10 @@ async function buildItemsIndex(bundle) {
 
 export async function planItemsFromWorld(bundle, files, options) {
   const { index, pack } = await buildItemsIndex(bundle);
-  const plan = planItemsImport(bundle, index, { ...options, chosenAssets: [...files.keys()], knownTypes: knownItemTypes() });
+  const plan = planItemsImport(bundle, index, {
+    ...options, chosenAssets: [...files.keys()], knownTypes: knownItemTypes(),
+    knownTraits: knownWeaponTraits(), missingIcons: await missingSystemIcons(bundle)
+  });
   plan.packExists = !!pack;
   plan.assetBase = assetBase(bundle.source.key);
   return plan;
@@ -246,6 +277,9 @@ export async function applyItemsImport(bundle, files, options, onProgress) {
     report.plan = plan.summary;
     report.warnings.push(...plan.warnings);
     report.missingImages = plan.missingImages;
+    report.missingIcons = plan.missingIcons;
+    report.systemIcons = plan.summary.systemIcons;
+    report.itemWarnings = plan.itemWarnings;
     report.unknownTypes = plan.unknownTypes;
     report.orphans = runOptions.removeOrphans ? [] : plan.orphaned;
     const { index } = await buildItemsIndex(bundle);
@@ -273,6 +307,7 @@ export async function applyItemsImport(bundle, files, options, onProgress) {
 
     // 5. Creates and updates, in batches.
     const imgFor = (op) => {
+      if (op.img.kind === "system") return op.img.url;
       if (op.img.kind === "asset" && op.img.url && !op.img.url.startsWith("pending:")) return op.img.url;
       if (op.img.kind === "keep" || (op.img.kind === "asset" && op.op === "update")) return undefined;
       return defaultIcon(op.type);
@@ -309,8 +344,15 @@ export async function applyItemsImport(bundle, files, options, onProgress) {
     }
 
     // 6. Record what each written document now hashes to, so a later edit
-    //    in Foundry can be told apart from the import's own write.
-    const hashes = written.filter(Boolean).map(doc => ({ _id: doc.id, [`flags.${MODULE_ID}.item.docHash`]: currentDocHash(doc) }));
+    //    in Foundry can be told apart from the import's own write. Only the
+    //    keys the bundle sent count, so system defaults never look edited.
+    //    The shape is stored as a string: an object would be merged with the
+    //    previous one on update and keep keys the bundle has since dropped.
+    const opByKey = new Map(plan.items.map(op => [op.key, op]));
+    const hashes = written.filter(Boolean).map(doc => {
+      const shape = systemShape(opByKey.get(doc.flags?.[MODULE_ID]?.itemKey)?.system || {});
+      return { _id: doc.id, [`flags.${MODULE_ID}.item.editHash`]: docHash(docData(doc), shape), [`flags.${MODULE_ID}.item.editShape`]: JSON.stringify(shape) };
+    });
     for (const batch of chunks(hashes)) await ItemCls().updateDocuments(batch, { pack: pack.collection });
 
     // 7. Orphans, only when asked; then folders left empty (deepest first).
@@ -347,10 +389,13 @@ export function itemsReportHtml(report) {
     + `<tr><td>Items</td><td>created <strong>${report.created ?? 0}</strong> · updated <strong>${report.updated ?? 0}</strong> · unchanged <strong>${report.plan?.items?.unchanged ?? 0}</strong> · removed <strong>${report.deleted ?? 0}</strong></td></tr>`
     + `<tr><td>Folders</td><td>created <strong>${report.foldersCreated ?? 0}</strong> · removed <strong>${report.foldersDeleted ?? 0}</strong></td></tr>`
     + `<tr><td>Images</td><td>uploaded <strong>${report.uploaded?.length ?? 0}</strong> · failed <strong>${report.uploadErrors?.length ?? 0}</strong> · missing <strong>${report.missingImages?.length ?? 0}</strong></td></tr>`
+    + `<tr><td>System icons</td><td>used <strong>${report.systemIcons ?? 0}</strong> · missing <strong>${report.missingIcons?.length ?? 0}</strong></td></tr>`
     + `</table>`
     + listHtml("Warnings", report.warnings, w => esc(w))
+    + listHtml("Item warnings", report.itemWarnings, w => `${esc(w.name)} — ${esc(w.message)}`)
     + listHtml("Image upload failures", report.uploadErrors, e => esc(e))
     + listHtml("Items without their image (not chosen and not on the server)", report.missingImages, m => `${esc(m.name)} — <code>${esc(m.asset)}</code>`)
+    + listHtml("Items whose system icon doesn't exist (default icon used)", report.missingIcons, m => `${esc(m.name)} — <code>${esc(m.icon)}</code>`)
     + listHtml("Hand-edited items backed up to the world before overwriting", report.backups, n => esc(n))
     + listHtml("Unknown item types (skipped)", report.unknownTypes, u => `${esc(u.name)} — <code>${esc(u.type)}</code>`)
     + listHtml("Orphaned items kept", report.orphans, o => esc(o.name));
@@ -536,9 +581,10 @@ class ItemsImportApp extends TradingWindowBase {
         <tr><td>Compendium</td><td>${esc(plan.pack.label)} <span class="tt-hint">world.${esc(plan.pack.name)}</span>${plan.packExists ? "" : " — <strong>will be created</strong>"}</td></tr>
         <tr><td>Items</td><td>create <strong>${s.items.create}</strong> · update <strong>${s.items.update}</strong> · unchanged <strong>${s.items.unchanged}</strong> · orphaned <strong>${s.orphaned}</strong>${plan.removeOrphans ? ` (remove <strong>${s.items.delete}</strong>)` : ""}</td></tr>
         <tr><td>Folders</td><td>create <strong>${s.folders.create}</strong>${s.folders.delete ? ` · remove <strong>${s.folders.delete}</strong>` : ""}</td></tr>
-        <tr><td>Images</td><td>upload <strong>${s.assets.upload}</strong> · already uploaded <strong>${s.assets.present}</strong> · missing <strong>${s.assets.missing}</strong></td></tr>
-        <tr><td>Edited in Foundry</td><td><strong>${s.manualEdits}</strong>${s.manualEdits ? " (backed up to the world before overwriting)" : ""}</td></tr>
+        <tr><td>Images</td><td>system icons <strong>${s.systemIcons}</strong> (no upload) · upload <strong>${s.assets.upload}</strong> · already uploaded <strong>${s.assets.present}</strong> · missing <strong>${s.assets.missing}</strong> · missing system icons <strong>${s.missingIcons}</strong></td></tr>
+        <tr><td>Edited in Foundry</td><td><strong>${s.manualEdits}</strong>${s.manualEdits ? ` (backed up to "${esc(plan.source.short)} edits (backup)" before overwriting)` : ""}</td></tr>
         <tr><td>Unknown item types</td><td><strong>${s.unknownTypes}</strong>${s.unknownTypes ? " (skipped)" : ""}</td></tr>
+        <tr><td>Item warnings</td><td><strong>${s.itemWarnings}</strong>${s.itemWarnings ? " (see Details; the import can go ahead)" : ""}</td></tr>
       </table>
       <p class="tt-hint">${plan.changeCount === 0 ? "No changes — everything in this bundle is already imported." : `${plan.changeCount} change(s) to apply.`} Images go to <code>${esc(plan.assetBase)}</code>.</p>
       <details class="tt-lore-details"><summary>Details</summary>
@@ -546,6 +592,8 @@ class ItemsImportApp extends TradingWindowBase {
         ${listHtml(plan.removeOrphans ? "Orphaned items (will be removed)" : "Orphaned items (kept)", plan.orphaned, o => esc(o.name))}
         ${listHtml("Edited in Foundry", plan.manualEdits, m => esc(m.name))}
         ${listHtml("Unknown item types", plan.unknownTypes, u => `${esc(u.name)} — <code>${esc(u.type)}</code>`)}
+        ${listHtml("Item warnings", plan.itemWarnings, w => `${esc(w.name)} — ${esc(w.message)}`)}
+        ${listHtml("Missing system icons (the type's default icon is used)", plan.missingIcons, m => `${esc(m.name)} — <code>${esc(m.icon)}</code>`)}
         ${listHtml("Images to upload", plan.assets.filter(a => a.status === "upload"), a => `<code>${esc(a.path)}</code>`)}
         ${listHtml("Images missing (choose the images folder to include them)", plan.assets.filter(a => a.status === "missing"), a => `<code>${esc(a.path)}</code>`)}
         ${listHtml("Folders", plan.folders.filter(f => f.op !== "unchanged"), f => `${opBadge(f.op)} ${esc(f.key.slice(f.key.indexOf(":") + 1))}`)}
@@ -556,7 +604,12 @@ class ItemsImportApp extends TradingWindowBase {
   _renderContent() {
     if (!this.root) return;
     const disabled = this.busy || this.planning ? "disabled" : "";
-    let body = `<p class="tt-hint">Choose an items bundle (<code>.tt-items.json</code>) and the folder holding its images. Nothing is written until you review the dry run and click Apply.</p>
+    // Two packs from two books is normal, so the header names which one.
+    const title = this.bundle ? `Import Items: ${this.bundle.source.title} → ${this.bundle.pack.label}` : "Import Items Bundle";
+    const titleEl = this.element?.querySelector?.(".window-title");
+    if (titleEl) titleEl.textContent = title;
+    let body = (this.bundle ? `<h3 class="tt-lore-h">${esc(this.bundle.source.title)} → ${esc(this.bundle.pack.label)}</h3>` : "")
+      + `<p class="tt-hint">Choose an items bundle (<code>.tt-items.json</code>) and the folder holding its images. Nothing is written until you review the dry run and click Apply.</p>
       <div class="tt-inline-row">
         <button type="button" class="tt-btn tt-btn-ghost" data-tt-action="choose_bundle" ${disabled}>Choose bundle…</button>
         ${this.fileName ? `<span class="tt-hint">${esc(this.fileName)}</span>` : ""}

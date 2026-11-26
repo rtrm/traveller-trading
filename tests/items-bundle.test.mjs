@@ -1,16 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { validateItemsBundle, planItemsImport, itemHash, docHash, matchAssetFiles, folderKey, MAX_ITEMS_BYTES } from "../scripts/items-bundle.mjs";
+import { validateItemsBundle, planItemsImport, itemHash, docHash, systemShape, matchAssetFiles, folderKey, MAX_ITEMS_BYTES } from "../scripts/items-bundle.mjs";
 
 const FIXTURE_TEXT = readFileSync(new URL("./fixtures/sample.tt-items.json", import.meta.url), "utf8");
 const raw = () => JSON.parse(FIXTURE_TEXT);
 const fixture = () => validateItemsBundle(FIXTURE_TEXT).bundle;
 const ALL_ASSETS = ["test/blaster.webp"];
 
+const SHIP_TEXT = readFileSync(new URL("./fixtures/sample-ship.tt-items.json", import.meta.url), "utf8");
+const shipRaw = () => JSON.parse(SHIP_TEXT);
+const shipFixture = () => validateItemsBundle(SHIP_TEXT).bundle;
+const SHIP_ASSETS = ["test/torpedo.webp"];
+
+// Keys mgt2e adds to every new document of a type, which the bundle may not
+// send (a stand-in for the system's real template.json defaults).
+const TYPE_DEFAULTS = {
+  hardware: { hardware: { advantages: "", weapons: {}, isComputerCore: false, bridgeType: "standard" }, status: "", worn: false },
+  weapon: { weapon: { options: "" } }
+};
+function isPlain(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+function merge(base, over) {
+  const out = structuredClone(base);
+  for (const [k, v] of Object.entries(over)) out[k] = isPlain(v) && isPlain(out[k]) ? merge(out[k], v) : structuredClone(v);
+  return out;
+}
+
 // Simulates what items-import.mjs does with a plan: uploads, folders,
-// creates/updates (recording the document hash), and orphan deletion.
-// Returns the index the next plan would see.
+// creates/updates (merging type defaults and recording the edit hash), and
+// orphan deletion. Returns the index the next plan would see.
 let nextId = 0;
 const newId = () => `i${String(++nextId).padStart(15, "0")}`;
 function applyPlan(plan, index = {}) {
@@ -23,11 +41,12 @@ function applyPlan(plan, index = {}) {
   for (const i of plan.items) {
     if (i.op === "delete") { delete next.items[i.key]; continue; }
     if (i.op !== "create" && i.op !== "update") continue;
-    const img = i.img.kind === "asset" ? next.assets[i.img.path] : i.img.kind === "keep" ? next.items[i.key].img : "icons/default.svg";
-    const doc = { name: i.name, type: i.type, img, system: structuredClone(i.system) };
+    const img = i.img.kind === "asset" ? next.assets[i.img.path] : i.img.kind === "system" ? i.img.url : i.img.kind === "keep" ? next.items[i.key].img : "icons/default.svg";
+    const doc = { name: i.name, type: i.type, img, system: merge(TYPE_DEFAULTS[i.type] || {}, i.system) };
     const id = i.op === "create" ? newId() : next.items[i.key].id;
-    const hash = docHash(doc);
-    next.items[i.key] = { id, uuid: `Compendium.world.pack.Item.${id}`, ...doc, folderKey: i.folderKey, flag: { ...i.flag, docHash: hash }, currentDocHash: hash };
+    const shape = systemShape(i.system);
+    const flag = { ...i.flag, editHash: docHash(doc, shape), editShape: JSON.stringify(shape) };
+    next.items[i.key] = { id, uuid: `Compendium.world.pack.Item.${id}`, ...doc, folderKey: i.folderKey, flag, current: structuredClone(doc), currentDocHash: docHash(doc) };
   }
   next.sources[plan.source.key] = { bundleVersion: plan.bundleVersion };
   return next;
@@ -45,7 +64,7 @@ test("fixture validates", () => {
 test("validation rejects malformed bundles with clear messages", () => {
   const cases = [
     [{ ...raw(), format: "tt-lore-bundle" }, /not a Traveller Trading items bundle/],
-    [{ ...raw(), formatVersion: 2 }, /Unsupported items bundle formatVersion/],
+    [{ ...raw(), formatVersion: 3 }, /Unsupported items bundle formatVersion/],
     [(() => { const b = raw(); b.items[1].key = b.items[0].key; return b; })(), /Duplicate item key/],
     [(() => { const b = raw(); b.items[1].img = "test/other.webp"; return b; })(), /not listed in assets/],
     [(() => { const b = raw(); b.assets.push("../escape.webp"); return b; })(), /plain relative path/],
@@ -138,11 +157,23 @@ test("a missing item is orphaned, and removed only when asked", () => {
 
 test("a document hash mismatch is detected as a manual edit", () => {
   const index = applyPlan(planItemsImport(fixture(), {}, { chosenAssets: ALL_ASSETS }), {});
-  index.items["sample-items:test:blaster"].currentDocHash = docHash({ name: "Renamed by GM", type: "weapon", img: null, system: {} });
+  index.items["sample-items:test:blaster"].current.name = "Renamed by GM";
+  index.items["sample-items:test:stick"].current.system.weapon.damage = "9D6";
   const plan = planItemsImport(fixture(), index, { chosenAssets: ALL_ASSETS });
-  assert.deepEqual(plan.manualEdits.map(m => m.key), ["sample-items:test:blaster"]);
+  assert.deepEqual(plan.manualEdits.map(m => m.key), ["sample-items:test:blaster", "sample-items:test:stick"]);
   assert.equal(plan.items.find(i => i.key === "sample-items:test:blaster").op, "update");
-  assert.equal(plan.summary.items.update, 1);
+  assert.equal(plan.summary.items.update, 2);
+});
+
+test("items written by 2.1.0 (whole-document docHash) are still checked for edits", () => {
+  const index = applyPlan(planItemsImport(fixture(), {}, { chosenAssets: ALL_ASSETS }), {});
+  for (const item of Object.values(index.items)) {
+    delete item.flag.editHash; delete item.flag.editShape;
+    item.flag.docHash = item.currentDocHash;
+  }
+  assert.equal(planItemsImport(fixture(), index, { chosenAssets: ALL_ASSETS }).changeCount, 0);
+  index.items["sample-items:test:blaster"].currentDocHash = docHash({ name: "Renamed by GM", type: "weapon", img: null, system: {} });
+  assert.deepEqual(planItemsImport(fixture(), index, { chosenAssets: ALL_ASSETS }).manualEdits.map(m => m.key), ["sample-items:test:blaster"]);
 });
 
 test("the asset plan uploads only missing files unless re-upload is on", () => {
@@ -189,4 +220,125 @@ test("chosen files match assets by relative path, then by unique file name", () 
   const assets = ["weaponry/club.webp", "armour/club.webp", "weaponry/gauss-pistol.webp"];
   const matched = matchAssetFiles(assets, [{ path: "weaponry/club.webp" }, { path: "gauss-pistol.webp" }, { path: "club.webp" }]);
   assert.deepEqual([...matched.keys()].sort(), ["weaponry/club.webp", "weaponry/gauss-pistol.webp"]);
+});
+
+// --- starship equipment (format v2) -----------------------------------------
+
+test("a v2 bundle with system icons validates; as v1 it fails on the first system icon", () => {
+  const { bundle } = validateItemsBundle(SHIP_TEXT);
+  assert.equal(bundle.formatVersion, 2);
+  assert.equal(bundle.items.length, 6);
+  assert.equal(bundle.items[0].img, "systems/mgt2e/icons/hardware/turret_double.svg");
+  assert.throws(() => validateItemsBundle({ ...shipRaw(), formatVersion: 1 }), /items\[0\]\.img "systems\/mgt2e\/icons\/hardware\/turret_double\.svg" \(item "sample-ship:mounts:test-turret"\) is not listed in assets/);
+  assert.equal(validateItemsBundle(FIXTURE_TEXT).bundle.formatVersion, 1);
+});
+
+test("formatVersion 3 is rejected", () => {
+  assert.throws(() => validateItemsBundle({ ...shipRaw(), formatVersion: 3 }), /Unsupported items bundle formatVersion \(3\)/);
+});
+
+test("system icon paths can't escape or point off the server", () => {
+  for (const img of ["systems/../../etc/passwd", "https://example.com/a.png", "icons/../x.svg", "systems/mgt2e/icon.jpg"]) {
+    const b = shipRaw(); b.items[0].img = img;
+    assert.throws(() => validateItemsBundle(b), /sample-ship:mounts:test-turret/, img);
+  }
+});
+
+test("unknown ship enumerations are rejected, naming the item", () => {
+  const cases = [
+    [b => { b.items[0].system.hardware.system = "warp-core"; }, /hardware\.system .*"sample-ship:mounts:test-turret"/],
+    [b => { b.items[3].system.hardware.tonnage.tonCalc = "byGuess"; }, /hardware\.tonnage\.tonCalc .*"sample-ship:options:test-hangar"/],
+    [b => { b.items[3].system.hardware.tonnage.costCalc = "free"; }, /costCalc .*"sample-ship:options:test-hangar"/],
+    [b => { b.items[4].system.hardware.tonnage.powerCalc = "solar"; }, /powerCalc .*"sample-ship:options:test-coating"/],
+    [b => { b.items[0].system.hardware.mount = "turret5"; }, /hardware\.mount .*"sample-ship:mounts:test-turret"/],
+    [b => { b.items[1].system.weapon.mount = "turret2"; }, /weapon\.mount .*"sample-ship:weapons:test-laser"/],
+    [b => { b.items[1].system.weapon.spaceRange = "far"; }, /weapon\.spaceRange .*"sample-ship:weapons:test-laser"/],
+    [b => { b.items[0].system.cost = "MCr0.5"; }, /system\.cost .*must be a number/],
+    [b => { b.items[0].system.hardware.tons = null; }, /hardware\.tons .*must be a number/],
+    [b => { b.items[1].system.weapon.power = "4"; }, /weapon\.power .*must be a number/]
+  ];
+  for (const [change, message] of cases) {
+    const b = shipRaw(); change(b);
+    assert.throws(() => validateItemsBundle(b), message);
+  }
+  // The hangar's mount ("turret") isn't checked: it isn't weapon hardware.
+  assert.doesNotThrow(() => validateItemsBundle(SHIP_TEXT));
+});
+
+// Chosen: rejected, not reset. A bundle carrying ship-local item ids is a
+// converter bug worth fixing at the source.
+test("a non-empty hardware.weapons is rejected", () => {
+  const b = shipRaw(); b.items[0].system.hardware.weapons = { abc123: { active: true } };
+  assert.throws(() => validateItemsBundle(b), /hardware\.weapons .*"sample-ship:mounts:test-turret".* must be \{\}/);
+});
+
+test("unknown weapon traits and likely unit mistakes are warnings, not errors", () => {
+  const known = ["smart", "missile", "torpedo", "ap", "blast"];
+  const plan = planItemsImport(shipFixture(), {}, { chosenAssets: SHIP_ASSETS, knownTraits: known });
+  assert.deepEqual(plan.itemWarnings, [{ key: "sample-ship:weapons:test-torpedo-bay", name: "Test Torpedo Bay (Small)", message: 'unknown weapon trait "thrust"' }]);
+  assert.equal(plan.summary.itemWarnings, 1);
+  // Without a trait list nothing is checked.
+  assert.equal(planItemsImport(shipFixture(), {}).summary.itemWarnings, 0);
+  const b = shipRaw(); b.items[0].system.cost = 500000; b.items[1].system.cost = 1;
+  const units = planItemsImport(validateItemsBundle(b).bundle, {}).itemWarnings.map(w => w.key);
+  assert.deepEqual(units, ["sample-ship:mounts:test-turret", "sample-ship:weapons:test-laser"]);
+});
+
+test("planning the ship fixture creates all 6 items and folders; re-planning gives zero changes", () => {
+  const bundle = shipFixture();
+  const plan = planItemsImport(bundle, {}, { chosenAssets: SHIP_ASSETS });
+  assert.equal(plan.summary.items.create, 6);
+  assert.deepEqual(plan.folders.map(f => [f.op, f.key]), [
+    ["create", "sample-ship:Test Options"],
+    ["create", "sample-ship:Test Software"],
+    ["create", "sample-ship:Test Weapons"],
+    ["create", "sample-ship:Test Weapons/Bay Weapons"],
+    ["create", "sample-ship:Test Weapons/Mounts"],
+    ["create", "sample-ship:Test Weapons/Turret Weapons"]
+  ]);
+  assert.deepEqual(plan.items[0].img, { kind: "system", path: "systems/mgt2e/icons/hardware/turret_double.svg", url: "systems/mgt2e/icons/hardware/turret_double.svg" });
+  assert.equal(plan.summary.systemIcons, 4);
+  const index = applyPlan(plan, {});
+  const again = planItemsImport(bundle, index, { chosenAssets: SHIP_ASSETS });
+  assert.equal(again.changeCount, 0, JSON.stringify(again.summary));
+  assert.ok(again.items.every(i => i.op === "unchanged"));
+  assert.equal(again.summary.manualEdits, 0);
+});
+
+test("the ship asset plan uploads only the torpedo picture, never a system icon", () => {
+  const plan = planItemsImport(shipFixture(), {}, { chosenAssets: SHIP_ASSETS });
+  assert.deepEqual(plan.assets.map(a => [a.path, a.status]), [["test/torpedo.webp", "upload"]]);
+});
+
+test("a missing system icon falls back to the default icon and is reported", () => {
+  const missingIcons = ["systems/mgt2e/icons/items/software.svg"];
+  const plan = planItemsImport(shipFixture(), {}, { chosenAssets: SHIP_ASSETS, missingIcons });
+  assert.deepEqual(plan.items.find(i => i.key === "sample-ship:software:test-fire-control").img, { kind: "default" });
+  assert.deepEqual(plan.missingIcons.map(m => m.key), ["sample-ship:software:test-fire-control"]);
+  assert.equal(plan.summary.missingIcons, 1);
+  assert.equal(plan.summary.systemIcons, 3);
+});
+
+test("hardware with extra default keys in the stored document is not reported as edited", () => {
+  const index = applyPlan(planItemsImport(shipFixture(), {}, { chosenAssets: SHIP_ASSETS }), {});
+  const turret = index.items["sample-ship:mounts:test-turret"];
+  assert.equal(turret.current.system.hardware.isComputerCore, false); // a default the bundle didn't send
+  // A later mgt2e adds more defaults, and changes one the bundle never set.
+  turret.current.system.hardware.concealedDrive = false;
+  turret.current.system.hardware.bridgeType = "small";
+  turret.current.system.newSystemField = { a: 1 };
+  const plan = planItemsImport(shipFixture(), index, { chosenAssets: SHIP_ASSETS });
+  assert.equal(plan.summary.manualEdits, 0);
+  assert.equal(plan.changeCount, 0);
+  // A key the bundle did send still counts.
+  turret.current.system.hardware.tons = 2;
+  assert.deepEqual(planItemsImport(shipFixture(), index).manualEdits.map(m => m.key), ["sample-ship:mounts:test-turret"]);
+});
+
+test("a bundle that adds a key doesn't make the stored item look edited", () => {
+  const index = applyPlan(planItemsImport(shipFixture(), {}, { chosenAssets: SHIP_ASSETS }), {});
+  const b = shipRaw(); b.items[0].system.hardware.hardened = true; b.items[0].system.hardware.isComputerCore = true;
+  const plan = planItemsImport(validateItemsBundle(b).bundle, index, { chosenAssets: SHIP_ASSETS });
+  assert.equal(plan.summary.manualEdits, 0);
+  assert.deepEqual(plan.items.filter(i => i.op === "update").map(i => [i.key, i.reasons]), [["sample-ship:mounts:test-turret", ["changed in bundle"]]]);
 });
