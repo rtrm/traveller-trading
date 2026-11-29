@@ -3,7 +3,7 @@ import { getShipDocs, createShipDoc, deleteShipDoc } from "./data.mjs";
 import { esc, standardLookEnabled, createDialogV2 } from "./window-base.mjs";
 import { openGroupFinanceApp } from "./finance-app.mjs";
 import { openShipApp, closeShipAppIfOpen } from "./ship-app.mjs";
-import { openHookTrackerApp, isGameMaster } from "./lore-hooks.mjs";
+import { openHookTrackerApp, canSeeHooks } from "./lore-hooks.mjs";
 
 // Sibling Traveller modules whose sidebar icon this launcher's footer also
 // surfaces when they're installed and active — each exposes a no-arg
@@ -169,7 +169,7 @@ export class LauncherController {
       </li>`;
       // Only once a lore bundle has created a Hooks & Rumours journal, so
       // worlds that never import lore don't gain a dead entry.
-      if (isGameMaster() && game.journal.some(j => j.flags?.[MODULE_ID]?.lore?.kind === "hooks")) {
+      if (canSeeHooks() && game.journal.some(j => j.flags?.[MODULE_ID]?.lore?.kind === "hooks")) {
         footerHtml += `
       <li class="directory-item tt-launcher-item tt-launcher-add" data-tt-open-hooks>
         <span class="tt-launcher-icon"><i class="fa-solid fa-list-check"></i></span>

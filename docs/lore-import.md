@@ -125,15 +125,15 @@ The Hooks & Rumours entry stores two things separately:
 Every rendered hook shows a status badge, with a dropdown next to it for
 changing the status in place.
 
-Hooks are for users with Foundry's **Game Master** role only. Assistant GMs
-count as GMs elsewhere in Foundry, but not here:
+Hooks are for GMs only: users with Foundry's **Game Master** or **Assistant
+GM** role. Players never see them:
 
-- Only the Game Master can open the tracker, see its sidebar entry, or
-  change a hook's status.
-- The Hooks & Rumours journal is hidden from Assistant GMs in the Journal
-  directory. Players can't see it anyway, because its ownership is None.
-- When anyone else views a lore page, including a world page you've revealed
-  to players, its "Hooks & Rumours" section and "Also mentioned in" line are
+- Only GMs can open the tracker, see its sidebar entry, or change a hook's
+  status.
+- Players can't open the Hooks & Rumours journal, because its ownership is
+  None.
+- When a player views a lore page, including a world page you've revealed
+  to them, its "Hooks & Rumours" section and "Also mentioned in" line are
   removed as the page is displayed.
 
 That last step hides hooks on screen, but the text is still stored in the
