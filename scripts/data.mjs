@@ -149,7 +149,7 @@ export async function createShipDoc(name, isStorage) {
         cargoSpace: 0,
         berths: { high: 0, middle: 0, basic: 0, low: 0 },
         skills: { steward: 0, broker: 0, carouse: 0, streetwise: 0, admin: 0 },
-        cargo: [], cargoNotes: "",
+        cargo: [], cargoNotes: "", locker: [],
         passengers: [],
         freight: [],
         costs: { recurring: [] }

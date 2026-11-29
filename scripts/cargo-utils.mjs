@@ -30,6 +30,49 @@ export function removeCargoQuantity(ship, cargoId, quantity) {
   if (row.quantity <= 0) ship.cargo = ship.cargo.filter(c => c.id !== cargoId);
 }
 
+// ---------------------------------------------------------------------------
+// Ship's Locker: personal-scale equipment kept aboard, counted in items
+// rather than tons. No weight total is kept; an item's own weight (kg, per
+// item) is only used to suggest the cargo hold for anything heavy.
+// ---------------------------------------------------------------------------
+
+export const LOCKER_MAX_KG = 10;
+
+export function isHeavyForLocker(weightKg) {
+  return (Number(weightKg) || 0) > LOCKER_MAX_KG;
+}
+
+// Equipment a ship's locker would normally take is measured in kg, the
+// hold in tons: suggest a whole number of tons (at least one) for items
+// moved into the hold.
+export function suggestedHoldTons(weightKg, quantity) {
+  const kg = (Number(weightKg) || 0) * (Number(quantity) || 0);
+  return Math.max(1, Math.ceil(kg / 1000));
+}
+
+// The same item (same source and weight) merges into one row.
+export function addOrMergeLocker(ship, { itemName, img, sourceUuid, weight, quantity, itemType }) {
+  ship.locker = ship.locker || [];
+  const w = Number(weight) || 0;
+  const existing = ship.locker.find(l => (sourceUuid ? l.sourceUuid === sourceUuid : l.itemName === itemName) && (Number(l.weight) || 0) === w);
+  if (existing) {
+    existing.quantity = (Number(existing.quantity) || 0) + quantity;
+    if (img && !existing.img) existing.img = img;
+    return existing;
+  }
+  const row = { id: uid(), itemName, quantity, weight: w, notes: "", sourceUuid: sourceUuid || null, itemType: itemType || "", img: img || DEFAULT_ITEM_ICON };
+  ship.locker.push(row);
+  return row;
+}
+
+export function removeLockerQuantity(ship, lockerId, quantity) {
+  ship.locker = ship.locker || [];
+  const row = ship.locker.find(l => l.id === lockerId);
+  if (!row) return;
+  row.quantity = (Number(row.quantity) || 0) - quantity;
+  if (row.quantity <= 0) ship.locker = ship.locker.filter(l => l.id !== lockerId);
+}
+
 // Personal luggage allowance per boarded passenger, in tons — mirrors
 // ship-app.mjs's own copy (kept local there for its berth-upgrade display
 // logic); duplicated here only for the space-remaining figure trade-app.mjs

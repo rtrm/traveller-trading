@@ -8,7 +8,7 @@ import { TradingWindowBase, customSelectHtml, esc, fmtCr, createDialogV2 } from 
 import { openDestinationMapApp, resolveAndRememberLocation, formatHex } from "./destination-map.mjs";
 import { generatePassengers } from "./passenger-gen.mjs";
 import { generateFreight, LOT_SIZES } from "./freight-gen.mjs";
-import { addOrMergeCargo, removeCargoQuantity } from "./cargo-utils.mjs";
+import { addOrMergeCargo, removeCargoQuantity, addOrMergeLocker, removeLockerQuantity, isHeavyForLocker, suggestedHoldTons, LOCKER_MAX_KG } from "./cargo-utils.mjs";
 import { goodByName } from "./trade-data.mjs";
 import { openTradeMarketApp } from "./trade-app.mjs";
 import { logDebugBlock } from "./debug-log.mjs";
@@ -156,6 +156,53 @@ async function promptQuantity({ title, label, defaultValue, max }) {
   });
 }
 
+// One item as a card, in the style of the mgt2e character sheet's
+// inventory: title bar, picture, a few details, action icons along the
+// bottom. The title and picture are the drag handle (rowAttr, which the
+// drag handlers look for), so the card's own inputs stay easy to click.
+function itemCardHtml({ rowAttr, id, name, img, editable, tooltip, info, actions }) {
+  const drag = `${rowAttr} data-id="${id}" ${editable ? 'draggable="true"' : ""}`;
+  return `
+    <div class="tt-item-card" title="${esc(tooltip || "")}">
+      <div class="tt-item-card-title" ${drag}>${esc(name)}</div>
+      <div class="tt-item-card-body">
+        <img class="tt-item-card-img" ${drag} src="${esc(img || DEFAULT_ITEM_ICON)}" alt="">
+        <div class="tt-item-card-info">${info}</div>
+      </div>
+      ${editable && actions?.length ? `<div class="tt-item-card-actions">${actions.map(a =>
+        `<button type="button" class="tt-card-icon" data-tt-action="${a.action}" data-id="${id}" title="${esc(a.title)}" aria-label="${esc(a.title)}"><i class="fa-solid ${a.icon}"></i></button>`).join("")}</div>` : ""}
+    </div>`;
+}
+
+// Asked when an item over LOCKER_MAX_KG is dropped on the Ship's Locker.
+// Resolves "locker", "hold", or null for cancel.
+function askHeavyItem(itemName, weightKg) {
+  const content = document.createElement("div");
+  content.innerHTML = `<div id="tt-root"><p><strong>${esc(itemName)}</strong> weighs ${esc(weightKg)} kg. Items over ${LOCKER_MAX_KG} kg should go in the cargo hold.</p></div>`;
+  return new Promise(resolve => {
+    let resolved = false;
+    const finish = (value) => { if (!resolved) { resolved = true; resolve(value); } };
+    createDialogV2({
+      window: { title: "Heavy Item" },
+      content,
+      buttons: [
+        { action: "hold", label: "Place in Cargo Hold", default: true, callback: () => { finish("hold"); return "hold"; } },
+        { action: "locker", label: "Place in Ship's Locker", callback: () => { finish("locker"); return "locker"; } },
+        { action: "cancel", label: "Cancel", callback: () => { finish(null); return null; } }
+      ],
+      rejectClose: false
+    }, () => finish(null)).render(true);
+  });
+}
+
+// The Item a locker row points back to, for dragging it out again. An
+// item taken off an actor is removed from that actor, so its own uuid would
+// soon be dead: point at the world/compendium Item it came from instead.
+function lockerSourceUuid(item) {
+  if (!item.actor) return item.uuid;
+  return item._stats?.compendiumSource || item.flags?.core?.sourceId || null;
+}
+
 export function openShipApp(docId) {
   const existing = instances.get(docId);
   if (existing && existing.rendered) { existing.bringToFront(); return existing; }
@@ -230,6 +277,8 @@ class ShipApp extends TradingWindowBase {
       if (field) { await this._onFieldChange(field); return; }
       const cargoField = e.target.closest("[data-tt-cargo-field]");
       if (cargoField) { await this._onCargoFieldChange(cargoField); return; }
+      const lockerField = e.target.closest("[data-tt-locker-field]");
+      if (lockerField) { await this._onLockerFieldChange(lockerField); return; }
       const passField = e.target.closest("[data-tt-pass-field]");
       if (passField) { await this._onPassengerFieldChange(passField); return; }
       const freightField = e.target.closest("[data-tt-freight-field]");
@@ -250,7 +299,7 @@ class ShipApp extends TradingWindowBase {
     if (isStorage && !["cargo", "costs"].includes(this.shipTab)) this.shipTab = "cargo";
     const tabs = isStorage
       ? [["cargo", "Cargo"], ["costs", "Costs"]]
-      : [["cargo", "Cargo"], ["passengers", "Passengers"], ["costs", "Costs"], ["config", "Configuration"]];
+      : [["cargo", "Cargo"], ["locker", "Ship's Locker"], ["passengers", "Passengers"], ["costs", "Costs"], ["config", "Configuration"]];
     const tabsHtml = `<div class="tt-subtabs">${tabs.map(([id, label]) =>
       `<button type="button" class="tt-subtab ${this.shipTab === id ? "active" : ""}" data-tt-action="ship-tab" data-tt-shiptab="${id}">${label}</button>`
     ).join("")}</div>`;
@@ -284,6 +333,7 @@ class ShipApp extends TradingWindowBase {
 
   _shipTabHtml(doc) {
     if (this.shipTab === "cargo") return this._cargoHtml(doc);
+    if (this.shipTab === "locker") return this._lockerHtml(doc);
     if (this.shipTab === "passengers") return this._passengersHtml(doc);
     if (this.shipTab === "costs") return this._costsHtml(doc);
     return this._configHtml(doc);
@@ -401,24 +451,15 @@ class ShipApp extends TradingWindowBase {
       <div class="tt-cargo">
         <p class="tt-hint">Drag an Item here from the Items directory, an actor's inventory, or another ship/warehouse to add it to the hold. Drag a row out to move it elsewhere.</p>
         <div class="tt-cargo-summary">${spaceLine} &middot; Total value: ${fmtCr(totalValue)}</div>
-        <table class="tt-table">
-          <thead><tr><th>Item</th><th>Qty (t)</th><th>Base Value / t</th><th>Total Base Value</th><th></th></tr></thead>
-          <tbody>
-            ${cargo.map(c => `
-              <tr>
-                <td class="tt-cargo-item">
-                  <div class="tt-cargo-drag" data-tt-cargo-row data-id="${c.id}" ${editable ? 'draggable="true"' : ""} title="${esc(cargoTradeCodeTooltip(c.itemName))}">
-                    <img class="tt-cargo-icon" src="${esc(c.img || DEFAULT_ITEM_ICON)}" alt="">
-                    <span>${esc(c.itemName)}</span>
-                  </div>
-                </td>
-                <td><input type="number" ${editable ? "" : "disabled"} class="tt-cell-input" data-tt-cargo-field="quantity" data-id="${c.id}" value="${c.quantity}"></td>
-                <td><input type="number" ${editable ? "" : "disabled"} class="tt-cell-input" data-tt-cargo-field="unitValue" data-id="${c.id}" value="${c.unitValue}"></td>
-                <td>${fmtCr((Number(c.quantity) || 0) * (Number(c.unitValue) || 0))}</td>
-                <td>${editable ? `<button type="button" class="tt-icon-btn danger" data-tt-action="remove-cargo" data-id="${c.id}">Remove</button>` : ""}</td>
-              </tr>`).join("") || `<tr><td colspan="5" class="tt-empty">No cargo yet.</td></tr>`}
-          </tbody>
-        </table>
+        ${cargo.length ? `<div class="tt-item-grid">${cargo.map(c => itemCardHtml({
+          rowAttr: "data-tt-cargo-row", id: c.id, name: c.itemName, img: c.img, editable,
+          tooltip: cargoTradeCodeTooltip(c.itemName),
+          info: `
+            <label>Tons <input type="number" ${editable ? "" : "disabled"} class="tt-card-input" data-tt-cargo-field="quantity" data-id="${c.id}" value="${c.quantity}"></label>
+            <label>Cr/t <input type="number" ${editable ? "" : "disabled"} class="tt-card-input" data-tt-cargo-field="unitValue" data-id="${c.id}" value="${c.unitValue}"></label>
+            <span class="tt-card-value">${fmtCr((Number(c.quantity) || 0) * (Number(c.unitValue) || 0))}</span>`,
+          actions: [{ action: "remove-cargo", icon: "fa-trash", title: "Remove from the hold" }]
+        })).join("")}</div>` : `<p class="tt-empty">No cargo yet.</p>`}
         <div class="tt-field"><label>Notes</label><textarea ${editable ? "" : "disabled"} data-tt-field="ship.cargoNotes" rows="3">${esc(ship.cargoNotes)}</textarea></div>
         ${!isStorage ? `
         <div class="tt-panel-box" style="margin-top:16px;">
@@ -647,15 +688,16 @@ class ShipApp extends TradingWindowBase {
     });
   }
 
-  // Accepts a drop anywhere in the window, regardless of which tab is
-  // currently showing. A dropped Actor is routed to _onDropWorldActor
-  // (Current Location/Destination linking); everything else is cargo, and
-  // the view switches to the Cargo tab to show the result.
+  // Accepts a drop anywhere in the window. A dropped Actor is routed to
+  // _onDropWorldActor (Current Location/Destination linking). An Item, or a
+  // row dragged out of a Ship's Locker, goes to the Ship's Locker when that
+  // tab is showing and to the cargo hold otherwise. Rows dragged out of a
+  // cargo hold always go to the hold.
   async _onDrop(event) {
     event.preventDefault();
     let data;
     try { data = JSON.parse(event.dataTransfer.getData("text/plain")); } catch (err) { return; }
-    if (!data?.uuid) return;
+    if (!data?.uuid && !data?.ttLocker) return;
 
     if (data.type === "Actor") {
       await this._onDropWorldActor(event, data);
@@ -663,6 +705,22 @@ class ShipApp extends TradingWindowBase {
     }
     if (data.type !== "Item") return;
     if (!canEdit(this.doc)) { ui.notifications.warn("You don't have permission to add cargo here."); return; }
+    const toLocker = this.shipTab === "locker" && !isStorageKind(this.doc);
+
+    if (data.ttLocker) {
+      // Claimed before any await, for the dragging window's dragend (see
+      // claimDrag above).
+      claimDrag(data.ttLocker.dragId);
+      const sourceDoc = game.journal.get(data.ttLocker.docId);
+      if (!sourceDoc) return;
+      if (toLocker) {
+        if (data.ttLocker.docId === this.docId) return; // dropped back on its own locker
+        await this._moveLockerToLocker(sourceDoc, data.ttLocker);
+      } else {
+        await this._moveLockerToHold(sourceDoc, data.ttLocker.lockerId);
+      }
+      return;
+    }
 
     if (data.ttCargo) {
       // One of our own cargo rows, dragged from another (or this) ship/
@@ -698,6 +756,21 @@ class ShipApp extends TradingWindowBase {
     // is removed from the actor once added here).
     const item = await fromUuid(data.uuid);
     if (!item) return;
+    if (toLocker) {
+      const weight = Number(item.system?.weight) || 0;
+      if (isHeavyForLocker(weight)) {
+        const choice = await askHeavyItem(item.name, weight);
+        if (!choice) return;
+        if (choice === "hold") { await this._addItemToHold(item, { defaultTons: suggestedHoldTons(weight, 1) }); return; }
+      }
+      await this._addItemToLocker(item);
+      return;
+    }
+    await this._addItemToHold(item);
+  }
+
+  // Adds a dropped Item to the cargo hold, measured in tons.
+  async _addItemToHold(item, { defaultTons } = {}) {
     const fromActor = !!item.actor;
     const carriedByActor = Number(item.system?.quantity) || 1;
     const amount = await promptQuantity({
@@ -705,7 +778,7 @@ class ShipApp extends TradingWindowBase {
       label: fromActor
         ? `How many tons of ${item.name} (of ${carriedByActor} carried) are being moved to the hold?`
         : `How many tons of ${item.name} are being carried?`,
-      defaultValue: fromActor ? carriedByActor : 1,
+      defaultValue: defaultTons ?? (fromActor ? carriedByActor : 1),
       max: fromActor ? carriedByActor : undefined
     });
     if (!amount) return;
@@ -723,6 +796,130 @@ class ShipApp extends TradingWindowBase {
 
     this.shipTab = "cargo";
     this._renderContent();
+  }
+
+  // ---- Ship's Locker -----------------------------------------------------
+  // Personal-scale equipment kept aboard, counted in items, not tons. The
+  // locker deliberately keeps no weight total; each row shows its item's
+  // own weight only so heavy kit stands out.
+  _lockerHtml(doc) {
+    const ship = getShipData(doc);
+    const editable = canEdit(doc);
+    const dis = editable ? "" : "disabled";
+    const locker = ship.locker || [];
+    return `
+      <div class="tt-cargo tt-locker">
+        <p class="tt-hint">Drag an Item here from the Items directory, a compendium, an actor's inventory, or another ship's locker. Items over ${LOCKER_MAX_KG} kg should go in the cargo hold; you'll be asked. Drag a row out to give it to an actor or another ship, or use To Hold to move it into this ship's cargo hold.</p>
+        ${locker.length ? `<div class="tt-item-grid">${locker.map(l => itemCardHtml({
+          rowAttr: "data-tt-locker-row", id: l.id, name: l.itemName, img: l.img, editable,
+          tooltip: l.notes || "",
+          info: `
+            <label>Qty <input type="number" ${dis} min="0" class="tt-card-input" data-tt-locker-field="quantity" data-id="${l.id}" value="${l.quantity}"></label>
+            <span>${Number(l.weight) || 0}kg${isHeavyForLocker(l.weight) ? ` <span class="tt-badge tt-badge-cost" title="Over ${LOCKER_MAX_KG} kg: normally kept in the cargo hold">heavy</span>` : ""}</span>
+            <input type="text" ${dis} class="tt-card-input tt-card-notes" data-tt-locker-field="notes" data-id="${l.id}" value="${esc(l.notes || "")}" placeholder="Notes">`,
+          actions: [
+            { action: "locker-to-hold", icon: "fa-truck-ramp-box", title: "Move to the cargo hold" },
+            { action: "remove-locker", icon: "fa-trash", title: "Remove from the locker" }
+          ]
+        })).join("")}</div>` : `<p class="tt-empty">The ship's locker is empty.</p>`}
+      </div>`;
+  }
+
+  async _addItemToLocker(item) {
+    const fromActor = !!item.actor;
+    const carried = Number(item.system?.quantity) || 1;
+    const amount = await promptQuantity({
+      title: "Add to Ship's Locker",
+      label: fromActor ? `How many ${item.name} (of ${carried} carried) are going in the locker?` : `How many ${item.name} are going in the locker?`,
+      defaultValue: fromActor ? carried : 1,
+      max: fromActor ? carried : undefined
+    });
+    if (!amount) return;
+    const count = fromActor ? Math.min(amount, carried) : amount;
+    const ship = getShipData(this.doc);
+    addOrMergeLocker(ship, { itemName: item.name, img: item.img, sourceUuid: lockerSourceUuid(item), weight: item.system?.weight, quantity: count, itemType: item.type });
+    await saveShipData(this.doc, ship);
+    if (fromActor) {
+      const remaining = carried - count;
+      if (remaining > 0) await item.update({ "system.quantity": remaining });
+      else await item.delete();
+    }
+    this.shipTab = "locker";
+    this._renderContent();
+  }
+
+  async _onLockerFieldChange(el) {
+    if (!canEdit(this.doc)) { ui.notifications.warn("You don't have permission to edit this."); return; }
+    const ship = getShipData(this.doc);
+    const row = (ship.locker || []).find(l => l.id === el.dataset.id);
+    if (!row) return;
+    const field = el.dataset.ttLockerField;
+    if (field === "quantity") {
+      const qty = Math.max(0, Math.floor(Number(el.value) || 0));
+      if (qty === 0) ship.locker = ship.locker.filter(l => l.id !== row.id);
+      else row.quantity = qty;
+    } else row[field] = el.value;
+    await saveShipData(this.doc, ship);
+    this._renderContent();
+  }
+
+  async _action_remove_locker(btn) {
+    if (!canEdit(this.doc)) return;
+    const ship = getShipData(this.doc);
+    ship.locker = (ship.locker || []).filter(l => l.id !== btn.dataset.id);
+    await saveShipData(this.doc, ship);
+    this._renderContent();
+  }
+
+  async _action_locker_to_hold(btn) {
+    if (!canEdit(this.doc)) return;
+    await this._moveLockerToHold(this.doc, btn.dataset.id);
+  }
+
+  // Moves items from a Ship's Locker (this ship's or another's) into this
+  // ship's cargo hold: how many items, then how many tons they take up.
+  async _moveLockerToHold(sourceDoc, lockerId) {
+    const row = (getShipData(sourceDoc).locker || []).find(l => l.id === lockerId);
+    if (!row) return;
+    const available = Number(row.quantity) || 0;
+    let count = available;
+    if (available > 1) {
+      count = await promptQuantity({ title: "Move to Cargo Hold", label: `Move how many ${row.itemName} (of ${available}) to the cargo hold?`, defaultValue: available, max: available });
+      if (!count) return;
+      count = Math.min(count, available);
+    }
+    const tons = await promptQuantity({ title: "Move to Cargo Hold", label: `How many tons of hold space do ${count} ${row.itemName} take up?`, defaultValue: suggestedHoldTons(row.weight, count) });
+    if (!tons) return;
+    let unitValue = 0;
+    try { unitValue = (row.sourceUuid && (await fromUuid(row.sourceUuid))?.system?.cargo?.price) || 0; } catch (err) { unitValue = 0; }
+    const sameShip = sourceDoc.id === this.docId;
+    const source = getShipData(sourceDoc);
+    removeLockerQuantity(source, lockerId, count);
+    const dest = sameShip ? source : getShipData(this.doc);
+    addOrMergeCargo(dest, { itemName: row.itemName, unitValue, img: row.img, sourceUuid: row.sourceUuid, quantity: tons });
+    await saveShipData(sourceDoc, source);
+    if (!sameShip) await saveShipData(this.doc, dest);
+    this.shipTab = "cargo";
+    this._renderContent();
+    if (!sameShip) refreshShipApp(sourceDoc.id);
+  }
+
+  async _moveLockerToLocker(sourceDoc, drag) {
+    const available = Number(drag.quantity) || 0;
+    const amount = await promptQuantity({ title: "Move to Ship's Locker", label: `Move how many ${drag.itemName} (of ${available})?`, defaultValue: available, max: available });
+    if (!amount) return;
+    const count = Math.min(amount, available);
+    const source = getShipData(sourceDoc);
+    const row = (source.locker || []).find(l => l.id === drag.lockerId);
+    if (!row) return;
+    removeLockerQuantity(source, drag.lockerId, count);
+    await saveShipData(sourceDoc, source);
+    const dest = getShipData(this.doc);
+    addOrMergeLocker(dest, { itemName: row.itemName, img: row.img, sourceUuid: row.sourceUuid, weight: row.weight, quantity: count, itemType: row.itemType });
+    await saveShipData(this.doc, dest);
+    this.shipTab = "locker";
+    this._renderContent();
+    refreshShipApp(sourceDoc.id);
   }
 
   // A mgt2e World actor (imported from Traveller Map via world-import.mjs,
@@ -755,6 +952,8 @@ class ShipApp extends TradingWindowBase {
   // sheet handles it natively) and carries our own transfer details in
   // ttCargo (read only by _onDrop above).
   _onCargoDragStart(event) {
+    const lockerRow = event.target.closest("[data-tt-locker-row]");
+    if (lockerRow) { this._onLockerDragStart(event, lockerRow); return; }
     const row = event.target.closest("[data-tt-cargo-row]");
     if (!row) { event.preventDefault(); return; }
     const ship = getShipData(this.doc);
@@ -778,7 +977,51 @@ class ShipApp extends TradingWindowBase {
   // signal left, so — unless another of our own windows already claimed
   // this drag via _onDrop above — this asks the GM to confirm how much
   // actually left the hold, rather than guessing.
+  // Same idea as cargo rows: a standard Item drag (when the item still has
+  // a source to point at) so actor sheets accept it, plus ttLocker for our
+  // own windows.
+  _onLockerDragStart(event, row) {
+    const l = (getShipData(this.doc).locker || []).find(x => x.id === row.dataset.id);
+    if (!l) { event.preventDefault(); return; }
+    const dragId = uid();
+    row.dataset.ttDragId = dragId;
+    const payload = {
+      type: "Item",
+      ...(l.sourceUuid ? { uuid: l.sourceUuid } : {}),
+      ttLocker: { dragId, docId: this.docId, lockerId: l.id, quantity: Number(l.quantity) || 0, itemName: l.itemName }
+    };
+    event.dataTransfer.setData("text/plain", JSON.stringify(payload));
+    event.dataTransfer.effectAllowed = "copyMove";
+  }
+
+  // A locker row dropped outside our own windows (an actor sheet): ask how
+  // many actually left the locker, as for cargo rows below.
+  async _onLockerDragEnd(event, row) {
+    const dragId = row.dataset.ttDragId;
+    delete row.dataset.ttDragId;
+    if (!dragId) return;
+    await Promise.resolve();
+    if (claimedDragIds.has(dragId)) return;
+    if (event.dataTransfer.dropEffect === "none") return;
+    if (!canEdit(this.doc)) return;
+    const ship = getShipData(this.doc);
+    const l = (ship.locker || []).find(x => x.id === row.dataset.id);
+    if (!l) return;
+    const amount = await promptQuantity({
+      title: "Remove from Ship's Locker",
+      label: `Remove how many ${l.itemName} (of ${l.quantity}) from the locker? (Cancel if nothing was actually transferred.)`,
+      defaultValue: l.quantity,
+      max: l.quantity
+    });
+    if (!amount) return;
+    removeLockerQuantity(ship, l.id, Math.min(amount, l.quantity));
+    await saveShipData(this.doc, ship);
+    this._renderContent();
+  }
+
   async _onCargoDragEnd(event) {
+    const lockerRow = event.target.closest("[data-tt-locker-row]");
+    if (lockerRow) { await this._onLockerDragEnd(event, lockerRow); return; }
     const row = event.target.closest("[data-tt-cargo-row]");
     if (!row) return;
     const dragId = row.dataset.ttDragId;

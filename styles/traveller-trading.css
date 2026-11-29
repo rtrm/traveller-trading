@@ -497,3 +497,20 @@
 .tt-hook-badge[data-status="used"] { color: #3c9a5b; }
 .tt-hook-badge[data-status="discarded"] { color: #b04a3c; text-decoration: line-through; }
 .tt-hook-select { font-size: 0.8em; height: auto; width: auto; padding: 0 0.2em; }
+/* Item cards for the cargo hold and Ship's Locker (ship-app.mjs
+   itemCardHtml), modelled on the mgt2e character sheet's inventory cards.
+   Colours come from #tt-root's variables, so "Use Standard Foundry Styling"
+   applies here too. */
+#tt-root .tt-item-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin: 8px 0 12px; }
+#tt-root .tt-item-card { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 4px; box-shadow: 0 2px 4px rgba(0,0,0,0.35); overflow: hidden; }
+#tt-root .tt-item-card-title { background: var(--panel-alt); border-bottom: 1px solid var(--border); padding: 4px 8px; font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: grab; }
+#tt-root .tt-item-card-body { display: flex; gap: 8px; padding: 6px 8px; flex: 1; }
+#tt-root .tt-item-card-img { width: 56px; height: 56px; object-fit: contain; flex: none; border: none; cursor: grab; background: rgba(255,255,255,0.85); border-radius: 3px; }
+#tt-root .tt-item-card-info { display: flex; flex-direction: column; gap: 3px; font-size: 12px; min-width: 0; flex: 1; }
+#tt-root .tt-item-card-info label { display: flex; align-items: center; gap: 4px; color: var(--text-muted); }
+#tt-root .tt-card-input { width: 70px; padding: 2px 4px; font-size: 12px; background: var(--panel-alt); border: 1px solid var(--border); color: var(--text); border-radius: 3px; }
+#tt-root .tt-card-notes { width: 100%; }
+#tt-root .tt-card-value { font-family: "SFMono-Regular", Consolas, monospace; font-weight: 700; }
+#tt-root .tt-item-card-actions { display: flex; justify-content: flex-end; gap: 4px; padding: 0 6px 5px; }
+#tt-root .tt-card-icon { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 14px; padding: 2px 5px; line-height: 1; width: auto; }
+#tt-root .tt-card-icon:hover { color: var(--gold); }
