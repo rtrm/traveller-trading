@@ -8,7 +8,7 @@ import { TradingWindowBase, customSelectHtml, esc, fmtCr, createDialogV2 } from 
 import { openDestinationMapApp, resolveAndRememberLocation, formatHex } from "./destination-map.mjs";
 import { generatePassengers } from "./passenger-gen.mjs";
 import { generateFreight, LOT_SIZES } from "./freight-gen.mjs";
-import { addOrMergeCargo, removeCargoQuantity, addOrMergeLocker, removeLockerQuantity, isHeavyForLocker, suggestedHoldTons, LOCKER_MAX_KG } from "./cargo-utils.mjs";
+import { addOrMergeCargo, removeCargoQuantity, addOrMergeLocker, removeLockerQuantity, isHeavyForLocker, suggestedHoldTons, sortLockerRows, quickTransferCount, LOCKER_MAX_KG } from "./cargo-utils.mjs";
 import { goodByName } from "./trade-data.mjs";
 import { openTradeMarketApp } from "./trade-app.mjs";
 import { logDebugBlock } from "./debug-log.mjs";
@@ -195,6 +195,46 @@ function askHeavyItem(itemName, weightKg) {
   });
 }
 
+// A locker item being dragged out towards a character sheet. Foundry's own
+// Item drop handling creates the item there (or, on some sheets, adds to an
+// existing stack) with no callback to us, so these hooks spot whichever
+// happens on this client while the drag is in flight.
+let pendingGive = null;
+function matchesGive(item, give) {
+  const src = item._stats?.compendiumSource || item.flags?.core?.sourceId;
+  return (give.sourceUuid && src === give.sourceUuid) || item.name === give.name;
+}
+Hooks.on("createItem", (item) => {
+  const give = pendingGive;
+  if (give && item.actor && !give.created && !give.merged && matchesGive(item, give)) give.created = item;
+});
+Hooks.on("preUpdateItem", (item, changes) => {
+  const give = pendingGive;
+  if (give && item.actor && !give.created && give.mergedBefore === null && changes?.system?.quantity !== undefined && matchesGive(item, give)) {
+    give.mergedBefore = Number(item.system?.quantity) || 0;
+  }
+});
+Hooks.on("updateItem", (item, changes) => {
+  const give = pendingGive;
+  if (give && item.actor && !give.created && !give.merged && give.mergedBefore !== null && changes?.system?.quantity !== undefined && matchesGive(item, give)) give.merged = item;
+});
+async function waitForGive(give, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!give.created && !give.merged && Date.now() < end) await new Promise(r => setTimeout(r, 100));
+  return give.created || give.merged || null;
+}
+
+function itemTypeLabel(type) {
+  if (!type) return "Other";
+  const key = CONFIG.Item?.typeLabels?.[type];
+  const label = key ? game.i18n.localize(key) : "";
+  return label && label !== key ? label : type.charAt(0).toUpperCase() + type.slice(1);
+}
+
+function readLockerSort() {
+  try { return localStorage.getItem("traveller-trading.lockerSort") === "category" ? "category" : "name"; } catch (err) { return "name"; }
+}
+
 // The Item a locker row points back to, for dragging it out again. An
 // item taken off an actor is removed from that actor, so its own uuid would
 // soon be dead: point at the world/compendium Item it came from instead.
@@ -277,6 +317,12 @@ class ShipApp extends TradingWindowBase {
       if (field) { await this._onFieldChange(field); return; }
       const cargoField = e.target.closest("[data-tt-cargo-field]");
       if (cargoField) { await this._onCargoFieldChange(cargoField); return; }
+      if (e.target.matches("[data-tt-locker-sort]")) {
+        this.lockerSort = e.target.value === "category" ? "category" : "name";
+        try { localStorage.setItem("traveller-trading.lockerSort", this.lockerSort); } catch (err) { /* private window */ }
+        this._renderContent();
+        return;
+      }
       const lockerField = e.target.closest("[data-tt-locker-field]");
       if (lockerField) { await this._onLockerFieldChange(lockerField); return; }
       const passField = e.target.closest("[data-tt-pass-field]");
@@ -706,6 +752,7 @@ class ShipApp extends TradingWindowBase {
     if (data.type !== "Item") return;
     if (!canEdit(this.doc)) { ui.notifications.warn("You don't have permission to add cargo here."); return; }
     const toLocker = this.shipTab === "locker" && !isStorageKind(this.doc);
+    const shift = !!event.shiftKey;
 
     if (data.ttLocker) {
       // Claimed before any await, for the dragging window's dragend (see
@@ -713,11 +760,12 @@ class ShipApp extends TradingWindowBase {
       claimDrag(data.ttLocker.dragId);
       const sourceDoc = game.journal.get(data.ttLocker.docId);
       if (!sourceDoc) return;
+      const shiftAny = shift || !!data.ttLocker.shift;
       if (toLocker) {
         if (data.ttLocker.docId === this.docId) return; // dropped back on its own locker
-        await this._moveLockerToLocker(sourceDoc, data.ttLocker);
+        await this._moveLockerToLocker(sourceDoc, data.ttLocker, shiftAny);
       } else {
-        await this._moveLockerToHold(sourceDoc, data.ttLocker.lockerId);
+        await this._moveLockerToHold(sourceDoc, data.ttLocker.lockerId, { shift: shiftAny });
       }
       return;
     }
@@ -763,7 +811,7 @@ class ShipApp extends TradingWindowBase {
         if (!choice) return;
         if (choice === "hold") { await this._addItemToHold(item, { defaultTons: suggestedHoldTons(weight, 1) }); return; }
       }
-      await this._addItemToLocker(item);
+      await this._addItemToLocker(item, { shift });
       return;
     }
     await this._addItemToHold(item);
@@ -807,10 +855,15 @@ class ShipApp extends TradingWindowBase {
     const editable = canEdit(doc);
     const dis = editable ? "" : "disabled";
     const locker = ship.locker || [];
-    return `
-      <div class="tt-cargo tt-locker">
-        <p class="tt-hint">Drag an Item here from the Items directory, a compendium, an actor's inventory, or another ship's locker. Items over ${LOCKER_MAX_KG} kg should go in the cargo hold; you'll be asked. Drag a row out to give it to an actor or another ship, or use To Hold to move it into this ship's cargo hold.</p>
-        ${locker.length ? `<div class="tt-item-grid">${locker.map(l => itemCardHtml({
+    this.lockerSort ??= readLockerSort();
+    // Rows saved before 2.4.1 may not know their Item type; look it up from
+    // the source Item (world items and compendium indexes are both sync).
+    const typeOf = l => {
+      if (l.itemType) return l.itemType;
+      try { return (l.sourceUuid && fromUuidSync(l.sourceUuid)?.type) || ""; } catch (err) { return ""; }
+    };
+    const groups = sortLockerRows(locker.map(l => ({ ...l, itemType: typeOf(l) })), this.lockerSort, itemTypeLabel);
+    const cards = rows => `<div class="tt-item-grid">${rows.map(l => itemCardHtml({
           rowAttr: "data-tt-locker-row", id: l.id, name: l.itemName, img: l.img, editable,
           tooltip: l.notes || "",
           info: `
@@ -821,21 +874,38 @@ class ShipApp extends TradingWindowBase {
             { action: "locker-to-hold", icon: "fa-truck-ramp-box", title: "Move to the cargo hold" },
             { action: "remove-locker", icon: "fa-trash", title: "Remove from the locker" }
           ]
-        })).join("")}</div>` : `<p class="tt-empty">The ship's locker is empty.</p>`}
+        })).join("")}</div>`;
+    const sortSelect = `<label class="tt-locker-sort">Sort
+        <select class="tt-input" data-tt-locker-sort>
+          <option value="name" ${this.lockerSort === "name" ? "selected" : ""}>Name</option>
+          <option value="category" ${this.lockerSort === "category" ? "selected" : ""}>Category</option>
+        </select></label>`;
+    return `
+      <div class="tt-cargo tt-locker">
+        <p class="tt-hint">Drag an Item here from the Items directory, a compendium, a character's inventory, or another ship's locker. Items of the same kind stack together. Items over ${LOCKER_MAX_KG} kg should go in the cargo hold; you'll be asked. Drag a card out to give it to a character or another ship, or use the hold icon to move it into this ship's cargo hold. A single item moves without asking; for a stack you're asked how many (hold Shift to move just one).</p>
+        ${locker.length ? `${sortSelect}${groups.map(g => `${g.category ? `<h4 class="tt-locker-group">${esc(g.category)}</h4>` : ""}${cards(g.rows)}`).join("")}`
+          : `<p class="tt-empty">The ship's locker is empty.</p>`}
       </div>`;
   }
 
-  async _addItemToLocker(item) {
+  // A stack of one, or a drop with Shift held, adds one item without
+  // asking; a larger stack asks how many, suggesting one.
+  async _addItemToLocker(item, { shift = false } = {}) {
     const fromActor = !!item.actor;
-    const carried = Number(item.system?.quantity) || 1;
-    const amount = await promptQuantity({
-      title: "Add to Ship's Locker",
-      label: fromActor ? `How many ${item.name} (of ${carried} carried) are going in the locker?` : `How many ${item.name} are going in the locker?`,
-      defaultValue: fromActor ? carried : 1,
-      max: fromActor ? carried : undefined
-    });
-    if (!amount) return;
-    const count = fromActor ? Math.min(amount, carried) : amount;
+    const carried = Math.max(1, Math.floor(Number(item.system?.quantity) || 1));
+    const quick = quickTransferCount(carried, shift);
+    let count = quick.count ?? 0;
+    if (quick.ask) {
+      const amount = await promptQuantity({
+        title: "Add to Ship's Locker",
+        label: fromActor ? `How many ${item.name} (of ${carried} carried) are going in the locker?` : `How many ${item.name} (of ${carried}) are going in the locker?`,
+        defaultValue: 1,
+        max: fromActor ? carried : undefined
+      });
+      if (!amount) return;
+      count = fromActor ? Math.min(Math.floor(amount), carried) : Math.floor(amount);
+    }
+    if (!count) return;
     const ship = getShipData(this.doc);
     addOrMergeLocker(ship, { itemName: item.name, img: item.img, sourceUuid: lockerSourceUuid(item), weight: item.system?.weight, quantity: count, itemType: item.type });
     await saveShipData(this.doc, ship);
@@ -878,16 +948,18 @@ class ShipApp extends TradingWindowBase {
 
   // Moves items from a Ship's Locker (this ship's or another's) into this
   // ship's cargo hold: how many items, then how many tons they take up.
-  async _moveLockerToHold(sourceDoc, lockerId) {
+  async _moveLockerToHold(sourceDoc, lockerId, { shift = false } = {}) {
     const row = (getShipData(sourceDoc).locker || []).find(l => l.id === lockerId);
     if (!row) return;
     const available = Number(row.quantity) || 0;
-    let count = available;
-    if (available > 1) {
-      count = await promptQuantity({ title: "Move to Cargo Hold", label: `Move how many ${row.itemName} (of ${available}) to the cargo hold?`, defaultValue: available, max: available });
+    const quick = quickTransferCount(available, shift);
+    let count = quick.count ?? 0;
+    if (quick.ask) {
+      count = await promptQuantity({ title: "Move to Cargo Hold", label: `Move how many ${row.itemName} (of ${available}) to the cargo hold?`, defaultValue: 1, max: available });
       if (!count) return;
-      count = Math.min(count, available);
+      count = Math.min(Math.floor(count), available);
     }
+    if (!count) return;
     const tons = await promptQuantity({ title: "Move to Cargo Hold", label: `How many tons of hold space do ${count} ${row.itemName} take up?`, defaultValue: suggestedHoldTons(row.weight, count) });
     if (!tons) return;
     let unitValue = 0;
@@ -904,11 +976,16 @@ class ShipApp extends TradingWindowBase {
     if (!sameShip) refreshShipApp(sourceDoc.id);
   }
 
-  async _moveLockerToLocker(sourceDoc, drag) {
+  async _moveLockerToLocker(sourceDoc, drag, shift = false) {
     const available = Number(drag.quantity) || 0;
-    const amount = await promptQuantity({ title: "Move to Ship's Locker", label: `Move how many ${drag.itemName} (of ${available})?`, defaultValue: available, max: available });
-    if (!amount) return;
-    const count = Math.min(amount, available);
+    const quick = quickTransferCount(available, shift);
+    let count = quick.count ?? 0;
+    if (quick.ask) {
+      const amount = await promptQuantity({ title: "Move to Ship's Locker", label: `Move how many ${drag.itemName} (of ${available})?`, defaultValue: 1, max: available });
+      if (!amount) return;
+      count = Math.min(Math.floor(amount), available);
+    }
+    if (!count) return;
     const source = getShipData(sourceDoc);
     const row = (source.locker || []).find(l => l.id === drag.lockerId);
     if (!row) return;
@@ -970,6 +1047,75 @@ class ShipApp extends TradingWindowBase {
     event.dataTransfer.effectAllowed = "copyMove";
   }
 
+  // Same idea as cargo rows: a standard Item drag (when the item still has
+  // a source to point at) so actor sheets accept it, plus ttLocker for our
+  // own windows. Shift at the start of the drag is remembered, since some
+  // browsers don't report it on the drop.
+  _onLockerDragStart(event, row) {
+    const l = (getShipData(this.doc).locker || []).find(x => x.id === row.dataset.id);
+    if (!l) { event.preventDefault(); return; }
+    const dragId = uid();
+    row.dataset.ttDragId = dragId;
+    if (event.shiftKey) row.dataset.ttShift = "1";
+    const payload = {
+      type: "Item",
+      ...(l.sourceUuid ? { uuid: l.sourceUuid } : {}),
+      ttLocker: { dragId, docId: this.docId, lockerId: l.id, quantity: Number(l.quantity) || 0, itemName: l.itemName, shift: !!event.shiftKey }
+    };
+    event.dataTransfer.setData("text/plain", JSON.stringify(payload));
+    event.dataTransfer.effectAllowed = "copyMove";
+    pendingGive = { dragId, name: l.itemName, sourceUuid: l.sourceUuid, created: null, merged: null, mergedBefore: null };
+  }
+
+  // A locker row dropped on a character sheet. Foundry's own drop creates
+  // one item there (or adds one to a matching stack) and tells us nothing,
+  // so watch for that (pendingGive, above), then settle how many were
+  // given: one without asking for a stack of one or with Shift held,
+  // otherwise ask (suggesting one). The character's item is then set to
+  // that quantity and the locker reduced to match. If nothing arrives on a
+  // character, the locker is left alone.
+  async _onLockerDragEnd(event, row) {
+    const dragId = row.dataset.ttDragId;
+    const shift = row.dataset.ttShift === "1" || !!event.shiftKey;
+    delete row.dataset.ttDragId;
+    delete row.dataset.ttShift;
+    if (!dragId) return;
+    const give = pendingGive?.dragId === dragId ? pendingGive : null;
+    await Promise.resolve();
+    if (claimedDragIds.has(dragId) || event.dataTransfer.dropEffect === "none" || !canEdit(this.doc) || !give) {
+      if (give) pendingGive = null;
+      return;
+    }
+    const received = await waitForGive(give);
+    pendingGive = null;
+    if (!received) return;
+    const ship = getShipData(this.doc);
+    const l = (ship.locker || []).find(x => x.id === row.dataset.id);
+    if (!l) return;
+    const quick = quickTransferCount(l.quantity, shift);
+    let count = quick.count ?? 0;
+    if (quick.ask) {
+      const answer = await promptQuantity({
+        title: "Give from Ship's Locker",
+        label: `How many ${l.itemName} (of ${l.quantity}) is ${received.actor?.name || "the character"} taking? (Cancel if none.)`,
+        defaultValue: 1,
+        max: l.quantity
+      });
+      count = answer ? Math.min(Math.floor(answer), Number(l.quantity) || 0) : 0;
+    }
+    if (give.created) {
+      if (!count) await give.created.delete();
+      else if ((Number(give.created.system?.quantity) || 1) !== count) await give.created.update({ "system.quantity": count });
+    } else if (give.merged && give.mergedBefore !== null) {
+      const target = give.mergedBefore + count;
+      if ((Number(give.merged.system?.quantity) || 0) !== target) await give.merged.update({ "system.quantity": target });
+    }
+    if (!count) return;
+    removeLockerQuantity(ship, l.id, count);
+    await saveShipData(this.doc, ship);
+    this._renderContent();
+  }
+
   // The one direction we can't handle deterministically on drop: dropping
   // a cargo row onto an actor sheet (or anywhere else outside our own
   // windows) creates something there via Foundry's own native Item-drop
@@ -977,48 +1123,6 @@ class ShipApp extends TradingWindowBase {
   // signal left, so — unless another of our own windows already claimed
   // this drag via _onDrop above — this asks the GM to confirm how much
   // actually left the hold, rather than guessing.
-  // Same idea as cargo rows: a standard Item drag (when the item still has
-  // a source to point at) so actor sheets accept it, plus ttLocker for our
-  // own windows.
-  _onLockerDragStart(event, row) {
-    const l = (getShipData(this.doc).locker || []).find(x => x.id === row.dataset.id);
-    if (!l) { event.preventDefault(); return; }
-    const dragId = uid();
-    row.dataset.ttDragId = dragId;
-    const payload = {
-      type: "Item",
-      ...(l.sourceUuid ? { uuid: l.sourceUuid } : {}),
-      ttLocker: { dragId, docId: this.docId, lockerId: l.id, quantity: Number(l.quantity) || 0, itemName: l.itemName }
-    };
-    event.dataTransfer.setData("text/plain", JSON.stringify(payload));
-    event.dataTransfer.effectAllowed = "copyMove";
-  }
-
-  // A locker row dropped outside our own windows (an actor sheet): ask how
-  // many actually left the locker, as for cargo rows below.
-  async _onLockerDragEnd(event, row) {
-    const dragId = row.dataset.ttDragId;
-    delete row.dataset.ttDragId;
-    if (!dragId) return;
-    await Promise.resolve();
-    if (claimedDragIds.has(dragId)) return;
-    if (event.dataTransfer.dropEffect === "none") return;
-    if (!canEdit(this.doc)) return;
-    const ship = getShipData(this.doc);
-    const l = (ship.locker || []).find(x => x.id === row.dataset.id);
-    if (!l) return;
-    const amount = await promptQuantity({
-      title: "Remove from Ship's Locker",
-      label: `Remove how many ${l.itemName} (of ${l.quantity}) from the locker? (Cancel if nothing was actually transferred.)`,
-      defaultValue: l.quantity,
-      max: l.quantity
-    });
-    if (!amount) return;
-    removeLockerQuantity(ship, l.id, Math.min(amount, l.quantity));
-    await saveShipData(this.doc, ship);
-    this._renderContent();
-  }
-
   async _onCargoDragEnd(event) {
     const lockerRow = event.target.closest("[data-tt-locker-row]");
     if (lockerRow) { await this._onLockerDragEnd(event, lockerRow); return; }

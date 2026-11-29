@@ -513,4 +513,6 @@
 #tt-root .tt-card-value { font-family: "SFMono-Regular", Consolas, monospace; font-weight: 700; }
 #tt-root .tt-item-card-actions { display: flex; justify-content: flex-end; gap: 4px; padding: 0 6px 5px; }
 #tt-root .tt-card-icon { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 14px; padding: 2px 5px; line-height: 1; width: auto; }
-#tt-root .tt-card-icon:hover { color: var(--gold); }
+#tt-root .tt-card-icon:hover { color: var(--gold); }#tt-root .tt-locker-sort { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
+#tt-root .tt-locker-sort select { width: auto; padding: 3px 6px; }
+#tt-root .tt-locker-group { font-size: 12.5px; color: var(--gold); margin: 12px 0 2px; border-bottom: 1px solid var(--border); padding-bottom: 2px; }
