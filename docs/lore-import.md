@@ -34,8 +34,12 @@ Journal
    ├─ Reference                      folder (or the bundle's own folder name)
    │  └─ The Aslan Hierate           reference journal, pages from the bundle
    └─ Hooks & Rumours                index page + hook status
-Import Log                           one dated page per import, last 20 kept (shared with items imports)
+Import Log                           one dated page per import, last 20 kept (lore only)
 ```
+
+Since 3.0.0 the Import Log is for lore imports only. Items imports have
+moved to the Traveller Content Import module, which keeps its own "Content
+Import Log". Pages that earlier items imports wrote here stay as history.
 
 All imported journals use default ownership **None**, so players can't see
 them. To share a page, reveal it yourself in the usual way.

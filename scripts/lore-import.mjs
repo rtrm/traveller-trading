@@ -400,7 +400,8 @@ export function reportHtml(report) {
     + listHtml("Unresolved links", report.unresolved, u => `${esc(u.label)} → <code>${esc(u.key)}</code> <em>on</em> ${esc(u.page)}`);
 }
 
-// The shared import log (lore and items imports both write here): one
+// The import log (lore imports; up to 2.4.x items imports wrote here too,
+// and their pages stay as history): one
 // dated page per import, newest LOG_KEEP kept. Found by its key flag, so a
 // GM rename is fine. `registryUpdate` is an update object for the entry,
 // used to record each source's latest imported bundleVersion.

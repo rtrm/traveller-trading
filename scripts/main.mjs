@@ -14,7 +14,7 @@ import { registerWorldImportSettings } from "./world-import.mjs";
 import { registerWorldMapGenButton } from "./world-map-gen.mjs";
 import { registerLoreImportSettings, registerLoreSheetButtons } from "./lore-import.mjs";
 import { registerLoreHookDecorations } from "./lore-hooks.mjs";
-import { registerItemsImportSettings } from "./items-import.mjs";
+import { registerItemsMovedNotice, checkItemsMovedNotice } from "./items-moved-notice.mjs";
 
 Hooks.once("init", () => {
   registerTradeGoodsSettings();
@@ -25,7 +25,7 @@ Hooks.once("init", () => {
   // Tracker") sit right after Import Worlds in Configure Settings.
   registerLoreImportSettings();
   registerLoreHookDecorations();
-  registerItemsImportSettings();
+  registerItemsMovedNotice();
   registerWorldMapGenButton();
   // After the map buttons, so the Lore/Notes buttons land below them.
   registerLoreSheetButtons();
@@ -81,6 +81,9 @@ Hooks.once("ready", () => {
     // mechanic BEFORE sweeping for due ones, so nothing resolves under the
     // wrong rules — see migrateSupplierSearches' own comment.
     migrateSupplierSearches().then(() => checkPendingSupplierSearches());
+    // 3.0.0: one-off pointer to Traveller Content Import for worlds that
+    // used the old items import.
+    checkItemsMovedNotice().catch(err => console.error("Traveller Trading | Items-moved notice failed", err));
   }
 });
 

@@ -1,8 +1,8 @@
 {
   "id": "traveller-trading",
   "title": "Traveller Trading",
-  "description": "Group finances, starship finances, cargo, and passengers for Mongoose Traveller 2e campaigns. A sidebar icon opens a panel covering the group's shared finances and each managed starship (cargo, passengers, running costs, configuration).",
-  "version": "2.4.1",
+  "description": "Group finances, starship finances, cargo, and passengers for Mongoose Traveller 2e campaigns, with world import from travellermap.com and lore bundle import. Item and ship imports are in Traveller Content Import.",
+  "version": "3.0.0",
   "compatibility": {
     "minimum": "13",
     "verified": "14"
@@ -13,6 +13,9 @@
   "relationships": {
     "systems": [
       { "id": "mgt2e", "type": "system", "compatibility": {} }
+    ],
+    "recommends": [
+      { "id": "traveller-content-import", "type": "module", "reason": "Imports items bundles (Central Supply Catalogue, High Guard), which this module did up to 2.4.x." }
     ]
   },
   "esmodules": [
