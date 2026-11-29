@@ -122,8 +122,25 @@ The Hooks & Rumours entry stores two things separately:
 - **Hook status** (unused, seeded, used or discarded, plus a note) is yours.
   Importing a bundle never writes it, and removing a source keeps it.
 
-Every rendered hook shows a status badge. The GM also gets a dropdown next to
-the badge for changing the status in place.
+Every rendered hook shows a status badge, with a dropdown next to it for
+changing the status in place.
+
+Hooks are for users with Foundry's **Game Master** role only. Assistant GMs
+count as GMs elsewhere in Foundry, but not here:
+
+- Only the Game Master can open the tracker, see its sidebar entry, or
+  change a hook's status.
+- The Hooks & Rumours journal is hidden from Assistant GMs in the Journal
+  directory. Players can't see it anyway, because its ownership is None.
+- When anyone else views a lore page, including a world page you've revealed
+  to players, its "Hooks & Rumours" section and "Also mentioned in" line are
+  removed as the page is displayed.
+
+That last step hides hooks on screen, but the text is still stored in the
+page itself, so a player with programming know-how could read it from their
+browser. Foundry has no way to keep part of a revealed page secret. If that
+matters for a page, copy the parts you want players to read into a new
+journal and reveal that one instead.
 
 The tracker window lists every hook. You can:
 

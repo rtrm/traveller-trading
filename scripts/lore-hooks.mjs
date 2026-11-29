@@ -17,6 +17,13 @@ import { openLoreDocument } from "./lore-import.mjs";
 
 const STATUS_LABELS = { unused: "Unused", seeded: "Seeded", used: "Used", discarded: "Discarded" };
 
+// Hooks are for the Game Master role only. game.user.isGM is not enough:
+// Foundry also sets it for Assistant GMs, who must not see hooks either.
+export function isGameMaster() {
+  const role = CONST.USER_ROLES?.GAMEMASTER ?? 4;
+  return (game.user?.role ?? 0) >= role;
+}
+
 function hooksEntries() {
   return game.journal.filter(j => j.flags?.[MODULE_ID]?.lore?.kind === "hooks");
 }
@@ -36,7 +43,7 @@ function stateOf(entry, key) {
 }
 
 export async function setHookState(entry, id, patch) {
-  if (!game.user.isGM || !entry) return;
+  if (!isGameMaster() || !entry) return;
   const key = safeKey(id);
   const next = { ...stateOf(entry, key), ...patch, updatedAt: new Date().toISOString() };
   await entry.update({ [`flags.${MODULE_ID}.hookState.${key}`]: next });
@@ -64,17 +71,27 @@ function updateBadge(el) {
   if (select && select.value !== status) select.value = status;
 }
 
-// Adds a badge (and, for the GM, a status dropdown) to every rendered hook.
-// Works on the live DOM, so status changes show without re-rendering or
-// rewriting the page HTML the importer owns.
+// Everything hook-related that a lore page can contain. Hook text is part
+// of world and subsector page HTML, so a page the GM reveals to players
+// would otherwise show its hooks too.
+const HOOK_CONTENT = ".tt-lore-hooks, .tt-lore-hook-index, .tt-lore-also, [data-tt-hook]";
+
+// For the Game Master: adds a status badge and dropdown to every rendered
+// hook, on the live DOM, so status changes show without re-rendering or
+// rewriting the page HTML the importer owns. For anyone else (players and
+// Assistant GMs): removes hook content from the page as it renders.
 export function decorateHooks(root) {
   if (!root?.querySelectorAll) return;
+  if (!isGameMaster()) {
+    for (const el of root.querySelectorAll(HOOK_CONTENT)) el.remove();
+    return;
+  }
   for (const el of root.querySelectorAll("[data-tt-hook]")) {
     if (el.querySelector(":scope .tt-hook-status")) { updateBadge(el); continue; }
     const bar = document.createElement("span");
     bar.className = "tt-hook-status";
     bar.innerHTML = `<span class="tt-hook-badge" data-status="unused">Unused</span>`
-      + (game.user.isGM ? statusSelectHtml("unused", 'class="tt-hook-select" aria-label="Hook status"') : "");
+      + statusSelectHtml("unused", 'class="tt-hook-select" aria-label="Hook status"');
     const select = bar.querySelector("select");
     select?.addEventListener("change", async (event) => {
       event.stopPropagation();
@@ -89,7 +106,20 @@ export function decorateHooks(root) {
 }
 
 export function refreshAllHookBadges() {
+  if (!isGameMaster()) return;
   for (const el of document.querySelectorAll("[data-tt-hook]")) updateBadge(el);
+}
+
+// Foundry shows Assistant GMs every journal in the Journal directory, so
+// hide the Hooks & Rumours entries there for anyone but the Game Master.
+// (Players never see them: the importer creates them with ownership None.)
+function hideHooksInDirectory(app, html) {
+  if (isGameMaster()) return;
+  const root = html instanceof HTMLElement ? html : html?.[0] || app?.element;
+  if (!root?.querySelectorAll) return;
+  for (const entry of hooksEntries()) {
+    for (const li of root.querySelectorAll(`[data-entry-id="${entry.id}"], [data-document-id="${entry.id}"]`)) li.remove();
+  }
 }
 
 // Journal page rendering has changed between v13 and v14 (and between
@@ -118,6 +148,7 @@ export function registerLoreHookDecorations() {
     "renderJournalEntryPageTextSheet", "renderJournalEntryPageProseMirrorSheet", "renderJournalEntryPageSheet",
     "renderJournalTextPageSheet", "renderJournalPageSheet", "renderJournalEntrySheet", "renderJournalSheet"
   ]) Hooks.on(hook, onSheetRender);
+  Hooks.on("renderJournalDirectory", hideHooksInDirectory);
 
   Hooks.on("updateJournalEntry", (doc, changes) => {
     const flags = changes?.flags?.[MODULE_ID];
@@ -138,7 +169,12 @@ export function registerLoreHookDecorations() {
 
 class HookTrackerMenu extends foundry.applications.api.ApplicationV2 {
   static DEFAULT_OPTIONS = { id: "tt-hook-tracker-menu", window: { title: "Hooks & Rumours Tracker" } };
-  async render(options) { openHookTrackerApp(); return this; }
+  async render(options) {
+    // The menu is "restricted", which Foundry also opens to Assistant GMs.
+    if (!isGameMaster()) { ui.notifications.warn("The Hooks & Rumours Tracker is only available to the Game Master."); return this; }
+    openHookTrackerApp();
+    return this;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +183,7 @@ class HookTrackerMenu extends foundry.applications.api.ApplicationV2 {
 
 let trackerInstance = null;
 export function openHookTrackerApp() {
-  if (!game.user.isGM) return null;
+  if (!isGameMaster()) return null;
   if (trackerInstance?.rendered) { trackerInstance.bringToFront(); return trackerInstance; }
   trackerInstance = new HookTrackerApp();
   trackerInstance.render(true);
