@@ -57,7 +57,7 @@ function statusSelectHtml(status, attr) {
 }
 
 function updateBadge(el) {
-  const bar = el.querySelector(":scope .tt-hook-status");
+  const bar = el.querySelector(":scope .tt-hook-status[data-tt-live]");
   if (!bar) return;
   const found = findHook(el.dataset.ttHook);
   const { status } = stateOf(found?.entry, found?.key);
@@ -79,16 +79,38 @@ const HOOK_CONTENT = ".tt-lore-hooks, .tt-lore-hook-index, .tt-lore-also, [data-
 // live DOM, so status changes show without re-rendering or rewriting the
 // page HTML the importer owns. For players: removes hook content from the
 // page as it renders.
+//
+// Never inside a text editor. Foundry's ProseMirror editor turns anything
+// added to its DOM into page content, so a badge added there was saved with
+// the page; the <select> was then stripped on save, leaving its option
+// labels as plain text ("UnusedSeededUsedDiscarded"). The live badge is
+// marked data-tt-live; saved leftovers without it are removed on display.
+const inEditor = el => !!el.closest('[contenteditable="true"], .ProseMirror, prose-mirror');
+const STALE_STATUS_TEXT = /^\s*(?:Unused|Seeded|Used|Discarded)+\s*$/;
+
+function removeSavedLeftovers(el) {
+  for (const old of el.querySelectorAll(".tt-hook-status:not([data-tt-live]), .tt-hook-badge, .tt-hook-select")) {
+    if (!old.closest("[data-tt-live]")) old.remove();
+  }
+  const head = el.querySelector(":scope > .tt-hook-head");
+  for (const node of [...(head?.childNodes || [])]) {
+    if (node.nodeType === Node.TEXT_NODE && STALE_STATUS_TEXT.test(node.textContent)) node.remove();
+  }
+}
+
 export function decorateHooks(root) {
   if (!root?.querySelectorAll) return;
   if (!canSeeHooks()) {
-    for (const el of root.querySelectorAll(HOOK_CONTENT)) el.remove();
+    for (const el of root.querySelectorAll(HOOK_CONTENT)) if (!inEditor(el)) el.remove();
     return;
   }
   for (const el of root.querySelectorAll("[data-tt-hook]")) {
-    if (el.querySelector(":scope .tt-hook-status")) { updateBadge(el); continue; }
+    if (inEditor(el)) continue;
+    if (el.querySelector(":scope .tt-hook-status[data-tt-live]")) { updateBadge(el); continue; }
+    removeSavedLeftovers(el);
     const bar = document.createElement("span");
     bar.className = "tt-hook-status";
+    bar.dataset.ttLive = "1";
     bar.innerHTML = `<span class="tt-hook-badge" data-status="unused">Unused</span>`
       + statusSelectHtml("unused", 'class="tt-hook-select" aria-label="Hook status"');
     const select = bar.querySelector("select");
