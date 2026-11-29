@@ -1,7 +1,7 @@
 import { MODULE_ID, DEFAULT_ITEM_ICON } from "./constants.mjs";
 import {
   getFinanceDoc, postTransaction, getShipData, saveShipData, deleteShipDoc, canEdit,
-  getCampaignDate, gameDayIndex, uid
+  getCampaignDate, gameDayIndex, uid, gameDateToDayIndex, dayIndexToGameDate
 } from "./data.mjs";
 import { PASSENGER_CATEGORIES, passengerCategoryInfo, passengerIncome, RECURRING_COST_PERIODS } from "./constants.mjs";
 import { TradingWindowBase, customSelectHtml, esc, fmtCr, createDialogV2 } from "./window-base.mjs";
@@ -306,6 +306,8 @@ class ShipApp extends TradingWindowBase {
         <div class="tt-field tt-field-checkbox"><label><input type="checkbox" ${dis} data-tt-field="ship.armed" ${ship.armed ? "checked" : ""}> Armed</label></div>
         <div class="tt-field"><label>Jump Rating</label><input type="number" ${dis} data-tt-numeric="true" data-tt-field="ship.jumpRating" min="0" max="6" value="${ship.jumpRating ?? 2}"></div>
         <div class="tt-field"><label>Total Cargo Space (tons)</label><input type="number" ${dis} data-tt-numeric="true" data-tt-field="ship.cargoSpace" value="${ship.cargoSpace || 0}"></div>
+        <div class="tt-field"><label>In Service From (DDD-YYYY)</label><input type="text" ${dis} data-tt-field="ship.inService" value="${esc(ship.inService || "")}" placeholder="e.g. ${esc(dayIndexToGameDate(gameDayIndex()) || "001-1105")}"></div>
+        <p class="tt-hint">The date this ship started operating. Its running costs (Costs tab) are only charged to Group Finance from this date on. Leave blank to charge from the day each cost was added.</p>
         <h4>Berths</h4>
         <div class="tt-inline-row">
           <div class="tt-field"><label>High</label><input type="number" ${dis} data-tt-numeric="true" data-tt-field="ship.berths.high" value="${ship.berths?.high || 0}"></div>
@@ -1162,8 +1164,14 @@ class ShipApp extends TradingWindowBase {
     const editable = canEdit(doc);
     const recurring = (ship.costs && ship.costs.recurring) || [];
     const hasStarport = recurring.some(c => c.period === "starport");
+    const startIdx = gameDateToDayIndex(ship.inService);
+    const nowIdx = gameDayIndex();
+    const startNote = startIdx !== null && nowIdx !== null && startIdx > nowIdx
+      ? `<p class="tt-hint">In service from ${esc(dayIndexToGameDate(startIdx))} (Configuration tab): running costs are not charged before then.</p>`
+      : "";
     return `
       <div class="tt-costs">
+        ${startNote}
         ${editable ? `
         <div class="tt-panel-box">
           <h3>Add Running Cost</h3>
@@ -1265,6 +1273,21 @@ class ShipApp extends TradingWindowBase {
     const value = el.type === "checkbox" ? el.checked : (el.dataset.ttNumeric === "true" ? Number(el.value) || 0 : el.value);
     const ship = getShipData(this.doc);
     const bareKey = path.replace(/^ship\./, "");
+    // In Service From: stored as normalised DDD-YYYY text, or removed when
+    // cleared. Invalid text is rejected rather than silently ignored, since
+    // a typo would otherwise switch the start date off.
+    if (bareKey === "inService") {
+      const text = String(value).trim();
+      if (!text) delete ship.inService;
+      else {
+        const idx = gameDateToDayIndex(text);
+        if (idx === null) { ui.notifications.warn("Enter the In Service date as DDD-YYYY, e.g. 001-1105 (day 1-365)."); this._renderContent(); return; }
+        ship.inService = dayIndexToGameDate(idx);
+      }
+      await saveShipData(this.doc, ship);
+      this._renderContent();
+      return;
+    }
     foundry.utils.setProperty(ship, bareKey, value);
     // Typing over a Current Location/Destination field invalidates any
     // World actor previously linked there via drag-and-drop (_onDropWorldActor

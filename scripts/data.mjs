@@ -48,9 +48,31 @@ export function formatGameDate(stored) {
 
 export function dayIndexToGameDate(idx) {
   if (typeof idx !== "number" || !Number.isFinite(idx)) return "";
-  const year = Math.floor(idx / 365);
+  // Days run 1-365, so day 365 of a year is a multiple of 365: subtract one
+  // before dividing, or it would print as day 000 of the following year.
+  const year = Math.floor((idx - 1) / 365);
   const day = idx - year * 365;
   return `${String(day).padStart(3, "0")}-${year}`;
+}
+
+// The inverse of dayIndexToGameDate: "DDD-YYYY" (Traveller order) to a day
+// index, or null when the text isn't a valid date. Day 1-365.
+export function gameDateToDayIndex(text) {
+  const m = /^\s*(\d{1,3})-(\d{1,5})\s*$/.exec(text || "");
+  if (!m) return null;
+  const day = Number(m[1]), year = Number(m[2]);
+  if (day < 1 || day > 365) return null;
+  return year * 365 + day;
+}
+
+// How many whole periods of one ship running cost are due, and where its
+// lastAppliedDay moves to. A ship's "In Service From" date (startIdx)
+// holds costs back until that day, then charges from it: periods before it
+// are never charged, even when a cost was added earlier.
+export function dueRunningCost({ lastAppliedDay, periodDays, nowIdx, startIdx = null }) {
+  const base = typeof startIdx === "number" && startIdx > lastAppliedDay ? startIdx : lastAppliedDay;
+  const steps = nowIdx > base ? Math.floor((nowIdx - base) / periodDays) : 0;
+  return { steps, lastAppliedDay: steps > 0 ? base + steps * periodDays : lastAppliedDay };
 }
 
 // ---------------------------------------------------------------------------
@@ -225,13 +247,14 @@ export async function processRecurring(financeDoc) {
     if (kind !== "ship" && kind !== "storage") continue;
     const ship = getShipData(shipDoc);
     const recurringCosts = (ship.costs && ship.costs.recurring) || [];
+    const startIdx = gameDateToDayIndex(ship.inService);
     let shipChanged = false;
     for (const c of recurringCosts) {
       if (c.period === "starport") continue; // manual only
       const periodDays = Number(c.period) || 30;
       if (typeof c.lastAppliedDay !== "number") { c.lastAppliedDay = nowIdx; shipChanged = true; continue; }
-      const elapsed = nowIdx - c.lastAppliedDay;
-      const steps = Math.floor(elapsed / periodDays);
+      const due = dueRunningCost({ lastAppliedDay: c.lastAppliedDay, periodDays, nowIdx, startIdx });
+      const steps = due.steps;
       if (steps <= 0) continue;
       const amount = -Math.abs(Number(c.amount) || 0) * steps;
       finance.balance = (finance.balance || 0) + amount;
@@ -243,7 +266,7 @@ export async function processRecurring(financeDoc) {
         realTime: new Date().toISOString(),
         gameDate: getCampaignDate()
       });
-      c.lastAppliedDay += steps * periodDays;
+      c.lastAppliedDay = due.lastAppliedDay;
       shipChanged = true;
       changed = true;
     }
